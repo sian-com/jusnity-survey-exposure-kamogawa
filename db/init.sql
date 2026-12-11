@@ -25,7 +25,12 @@ CREATE TABLE lab_surveys (
     show_prior_responses BOOLEAN NOT NULL DEFAULT FALSE,
     created_by INTEGER NOT NULL REFERENCES lab_staff_accounts(staff_id),
     approved_by INTEGER REFERENCES lab_staff_accounts(staff_id),
-    approved_at TIMESTAMPTZ
+    approved_at TIMESTAMPTZ,
+    CONSTRAINT chk_no_prior_with_personal_info CHECK (NOT (collects_personal_info AND show_prior_responses)),
+    CONSTRAINT chk_approver_not_creator CHECK (approved_by IS NULL OR approved_by <> created_by),
+    CONSTRAINT chk_published_personal_info_approved CHECK (
+        status <> 'published' OR NOT collects_personal_info OR approved_by IS NOT NULL
+    )
 );
 
 INSERT INTO lab_surveys (survey_code, title, status, collects_personal_info, show_prior_responses, created_by, approved_by, approved_at) VALUES
@@ -79,7 +84,8 @@ REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC, lab_app;
 GRANT SELECT (staff_id, api_token, staff_role) ON lab_staff_accounts TO lab_app;
 GRANT SELECT ON lab_surveys TO lab_app;
 GRANT UPDATE (status, show_prior_responses, approved_by, approved_at) ON lab_surveys TO lab_app;
-GRANT SELECT, INSERT ON lab_survey_responses TO lab_app;
+GRANT SELECT (response_id, survey_code, receipt_token, heard_from) ON lab_survey_responses TO lab_app;
+GRANT INSERT ON lab_survey_responses TO lab_app;
 GRANT USAGE ON SEQUENCE lab_survey_responses_response_id_seq TO lab_app;
 -- 記録は追記だけ（読み出し・書き換え・削除はできない）
 GRANT INSERT ON lab_access_logs TO lab_app;

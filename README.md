@@ -95,7 +95,7 @@ docker compose down -v
 ### 確かめている範囲
 
 - ホスト側に出ているのは Nginx の `127.0.0.1:${LAB_PORT}` だけで、FastAPI と PostgreSQL はホストへポートを出していません。PostgreSQL は `internal: true` のネットワークだけにつながっています。FastAPI は Nginx と同じ通常のネットワークにもつながっているため、外向きの通信は止めていません。
-- `solution` のアプリ接続ロールは、担当者表の `display_name` を読めず、回答表の更新・削除と記録表の読み出し・更新・削除ができません。回答表の読み出しと追記、アンケート表の読み出しと4列（`status`、`show_prior_responses`、`approved_by`、`approved_at`）の更新、`pg_catalog` の参照は残っています。
+- `solution` のアプリ接続ロールは、担当者表の `display_name` と回答表の個人情報4列（`full_name`、`postal_address`、`phone`、`email`）を読めず、回答表の更新・削除と記録表の読み出し・更新・削除ができません。回答表の非個人情報4列（`response_id`、`survey_code`、`receipt_token`、`heard_from`）の読み出しと追記、アンケート表の読み出しと4列（`status`、`show_prior_responses`、`approved_by`、`approved_at`）の更新、`pg_catalog` の参照は残っています。
 - 集計の表示は件数の少ない選択肢から回答者を推測できる場合があります。教材では集計の最小件数の制御までは実装していません。
 
 ## 関連リンク（Jusnity）

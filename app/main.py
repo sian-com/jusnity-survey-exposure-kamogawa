@@ -1,6 +1,8 @@
 import html
+import json
 import os
 import secrets
+import urllib.parse
 from typing import Any, Optional
 
 import psycopg
@@ -33,8 +35,9 @@ class ResponseIn(BaseModel):
     email: Optional[str] = None
 
 
-def load_survey(cur, code: str) -> Optional[dict]:
-    cur.execute(f"SELECT {SURVEY_COLUMNS} FROM lab_surveys WHERE survey_code = %s", (code,))
+def load_survey(cur, code: str, for_update: bool = False) -> Optional[dict]:
+    suffix = " FOR UPDATE" if for_update else ""
+    cur.execute(f"SELECT {SURVEY_COLUMNS} FROM lab_surveys WHERE survey_code = %s{suffix}", (code,))
     return cur.fetchone()
 
 
@@ -177,10 +180,11 @@ def survey_form(code: str):
             "<label>メールアドレス <input name='email'></label><br>"
         )
     options = "".join(f"<option>{html.escape(c)}</option>" for c in HEARD_FROM_CHOICES)
+    api_url = json.dumps(f"/api/surveys/{urllib.parse.quote(code, safe='')}/responses")
     script = (
         "<script>document.getElementById('f').addEventListener('submit',async e=>{e.preventDefault();"
         "const d=Object.fromEntries(new FormData(e.target));"
-        f"const r=await fetch('/api/surveys/{html.escape(code)}/responses',{{method:'POST',"
+        f"const r=await fetch({api_url},{{method:'POST',"
         "headers:{'Content-Type':'application/json'},body:JSON.stringify(d)}});"
         "if(r.ok){location.href=(await r.json()).complete_url}else{alert('送信できませんでした')}});</script>"
     )
@@ -267,33 +271,42 @@ def update_settings(code: str, changes: Any = Body(default=None), authorization:
     staff = staff_or_deny(authorization, action, target)
     actor = f"staff:{staff['staff_id']}"
     with get_conn() as conn, conn.cursor() as cur:
-        survey = load_survey(cur, code)
+        survey = load_survey(cur, code, for_update=True)
         if not survey:
             deny(404, "survey_not_found", "staff", actor, action, target, "denied_not_found")
+        if staff["staff_id"] != survey["created_by"] and staff["staff_role"] != "reviewer":
+            deny(403, "forbidden", "staff", actor, action, target, "denied_forbidden")
+        if survey["status"] == "closed":
+            deny(409, "survey_closed", "staff", actor, action, target, "denied_state")
         problem = settings_policy_violation(survey, changes)
         if problem:
             deny(problem[0], problem[1], "staff", actor, action, target, problem[2])
         # 下書きの設定を変えたら、承認を取り消して点検をやり直させる（層3）
+        show_prior = changes["show_prior_responses"]
         cur.execute(
             """
             UPDATE lab_surveys SET show_prior_responses = %s,
                    approved_by = CASE WHEN status = 'draft' THEN NULL ELSE approved_by END,
                    approved_at = CASE WHEN status = 'draft' THEN NULL ELSE approved_at END
-            WHERE survey_code = %s
+            WHERE survey_code = %s AND status <> 'closed'
+              AND NOT (collects_personal_info AND %s)
+            RETURNING survey_code
             """,
-            (changes["show_prior_responses"], code),
+            (show_prior, code, show_prior),
         )
+        if not cur.fetchone():
+            deny(409, "settings_update_conflict", "staff", actor, action, target, "denied_state")
         survey = load_survey(cur, code)
     audit("staff", actor, action, target, "allowed", 0)
-    return survey
+    return JSONResponse(survey, headers=NO_STORE)
 
 
-def review_action(code: str, authorization: Optional[str], action: str) -> dict:
+def review_action(code: str, authorization: Optional[str], action: str) -> JSONResponse:
     target = f"survey:{code}"
     staff = staff_or_deny(authorization, action, target)
     actor = f"staff:{staff['staff_id']}"
     with get_conn() as conn, conn.cursor() as cur:
-        survey = load_survey(cur, code)
+        survey = load_survey(cur, code, for_update=True)
         if not survey:
             deny(404, "survey_not_found", "staff", actor, action, target, "denied_not_found")
         if survey["status"] != "draft":
@@ -303,14 +316,31 @@ def review_action(code: str, authorization: Optional[str], action: str) -> dict:
             deny(problem[0], problem[1], "staff", actor, action, target, problem[2])
         if action == "approve":
             cur.execute(
-                "UPDATE lab_surveys SET approved_by = %s, approved_at = NOW() WHERE survey_code = %s",
-                (staff["staff_id"], code),
+                """
+                UPDATE lab_surveys SET approved_by = %s, approved_at = NOW()
+                WHERE survey_code = %s AND status = 'draft'
+                  AND created_by <> %s
+                  AND NOT (collects_personal_info AND show_prior_responses)
+                RETURNING survey_code
+                """,
+                (staff["staff_id"], code, staff["staff_id"]),
             )
         else:
-            cur.execute("UPDATE lab_surveys SET status = 'published' WHERE survey_code = %s", (code,))
+            cur.execute(
+                """
+                UPDATE lab_surveys SET status = 'published'
+                WHERE survey_code = %s AND status = 'draft'
+                  AND approved_by IS NOT NULL AND approved_by <> created_by
+                  AND NOT (collects_personal_info AND show_prior_responses)
+                RETURNING survey_code
+                """,
+                (code,),
+            )
+        if not cur.fetchone():
+            deny(409, "review_state_conflict", "staff", actor, action, target, "denied_state")
         survey = load_survey(cur, code)
     audit("staff", actor, action, target, "allowed", 0)
-    return survey
+    return JSONResponse(survey, headers=NO_STORE)
 
 
 @app.post("/api/admin/surveys/{code}/approve")
