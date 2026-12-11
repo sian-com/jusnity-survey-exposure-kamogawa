@@ -1,20 +1,22 @@
 import html
 import os
 import secrets
-from typing import Optional
+from typing import Any, Optional
 
 import psycopg
-from fastapi import Cookie, FastAPI, Header, HTTPException
+from fastapi import Body, Cookie, FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse
 from psycopg.rows import dict_row
 from pydantic import BaseModel
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 SERVICE_ID = "jusnity-survey-portal-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 HEARD_FROM_CHOICES = ("SNS", "チラシ", "知人の紹介", "その他")
 PERSONAL_FIELDS = ("full_name", "postal_address", "phone", "email")
 SURVEY_COLUMNS = "survey_code, title, status, collects_personal_info, show_prior_responses, created_by, approved_by"
+SETTABLE_KEYS = {"show_prior_responses"}
+NO_STORE = {"Cache-Control": "no-store"}
 
 app = FastAPI(title="Demo Survey Portal", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -31,24 +33,40 @@ class ResponseIn(BaseModel):
     email: Optional[str] = None
 
 
-class SettingsIn(BaseModel):
-    show_prior_responses: Optional[bool] = None
-    collects_personal_info: Optional[bool] = None
-
-
 def load_survey(cur, code: str) -> Optional[dict]:
     cur.execute(f"SELECT {SURVEY_COLUMNS} FROM lab_surveys WHERE survey_code = %s", (code,))
     return cur.fetchone()
 
 
-def render_page(title: str, body_html: str) -> HTMLResponse:
+def render_page(title: str, body_html: str, headers: Optional[dict] = None) -> HTMLResponse:
     return HTMLResponse(
         "<!doctype html><html lang='ja'><head><meta charset='utf-8'>"
-        f"<title>{html.escape(title)}</title></head><body>{body_html}</body></html>"
+        f"<title>{html.escape(title)}</title></head><body>{body_html}</body></html>",
+        headers=headers,
     )
 
 
-def authenticate_staff(authorization: Optional[str]) -> dict:
+def audit(actor_kind: str, actor_ref: str, action: str, target_ref: str, decision: str, returned_count: int = 0) -> None:
+    """層4：閲覧・設定変更・承認・公開の判断を、個人情報・受付番号・トークンを含めずに記録する。
+
+    拒否のときは呼び出し元の取引が巻き戻るため、記録は別の接続で即時に確定させる。
+    """
+    with psycopg.connect(DATABASE_URL, autocommit=True) as conn:
+        conn.execute(
+            """
+            INSERT INTO lab_access_logs (actor_kind, actor_ref, action, target_ref, decision, returned_count)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            """,
+            (actor_kind, actor_ref, action, target_ref, decision, returned_count),
+        )
+
+
+def deny(status: int, detail: str, actor_kind: str, actor_ref: str, action: str, target_ref: str, decision: str):
+    audit(actor_kind, actor_ref, action, target_ref, decision, 0)
+    raise HTTPException(status_code=status, detail=detail)
+
+
+def staff_or_deny(authorization: Optional[str], action: str, target_ref: str) -> dict:
     token = ""
     if authorization and authorization.startswith("Bearer "):
         token = authorization.removeprefix("Bearer ").strip()
@@ -59,11 +77,11 @@ def authenticate_staff(authorization: Optional[str]) -> dict:
             ).fetchone()
         if staff:
             return staff
-    raise HTTPException(status_code=401, detail="authentication_required")
+    deny(401, "authentication_required", "anonymous", "-", action, target_ref, "denied_unauthenticated")
 
 
-def resolve_receipt(code: str, receipt: Optional[str]) -> dict:
-    # 受付番号（回答の送信時に発行）を持つ人だけが完了画面を開ける。
+def respondent_or_deny(code: str, receipt: Optional[str], action: str) -> dict:
+    target = f"survey:{code}"
     if receipt:
         with get_conn() as conn:
             me = conn.execute(
@@ -71,37 +89,70 @@ def resolve_receipt(code: str, receipt: Optional[str]) -> dict:
             ).fetchone()
         if me:
             if me["survey_code"] != code:
-                raise HTTPException(status_code=403, detail="receipt_for_other_survey")
+                deny(403, "receipt_for_other_survey", "respondent", f"response:{me['response_id']}", action, target,
+                     "denied_forbidden")
             return me
-    raise HTTPException(status_code=401, detail="receipt_required")
+    deny(401, "receipt_required", "anonymous", "-", action, target, "denied_unauthenticated")
 
 
 def respondent_view(cur, survey: dict, me: dict) -> tuple[dict, int]:
-    # 設定の確認不足（層1）と、完了画面に返す内容の作り（層2）：
-    # 「それまでの回答を表示」がオンだと、自分より前に回答した人の行を、
-    # 氏名・住所・電話番号の列ごとそのまま完了画面へ返している（メールアドレスの列は返していない）。
-    view = {"show_prior_responses": survey["show_prior_responses"], "prior_responses": []}
+    """層2：完了画面に返すのは、個人情報を含まない選択式設問の集計だけ。
+
+    設定がオンになっていても、回答者ごとの行や氏名・住所・電話番号・メールアドレスの列は返さない。
+    戻り値の2つ目は「他の回答者の行を何件返したか」（記録用。この実装では常に 0）。
+    """
+    view = {"show_prior_responses": bool(survey["show_prior_responses"]), "summary": None}
     if survey["show_prior_responses"]:
         cur.execute(
-            """
-            SELECT response_id, full_name, postal_address, phone, heard_from
-            FROM lab_survey_responses
-            WHERE survey_code = %s AND response_id < %s
-            ORDER BY response_id
-            """,
-            (survey["survey_code"], me["response_id"]),
+            "SELECT heard_from, count(*) AS n FROM lab_survey_responses WHERE survey_code = %s GROUP BY heard_from",
+            (survey["survey_code"],),
         )
-        view["prior_responses"] = cur.fetchall()
-    return view, len(view["prior_responses"])
+        counts = {c: 0 for c in HEARD_FROM_CHOICES}
+        for row in cur.fetchall():
+            if row["heard_from"] in counts:
+                counts[row["heard_from"]] = row["n"]
+        view["summary"] = {"total_responses": sum(counts.values()), "heard_from": counts}
+    return view, 0
 
 
-def complete_payload(code: str, receipt: Optional[str]) -> dict:
-    me = resolve_receipt(code, receipt)
+def complete_payload(code: str, receipt: Optional[str], action: str) -> dict:
+    me = respondent_or_deny(code, receipt, action)
     with get_conn() as conn, conn.cursor() as cur:
         survey = load_survey(cur, code)
-        view, _shown = respondent_view(cur, survey, me)
-    # 記録の欠落（層4）：誰が完了画面を開き、何人分の回答が表示されたかを記録していない。
+        view, shown = respondent_view(cur, survey, me)
+    audit("respondent", f"response:{me['response_id']}", action, f"survey:{code}", "allowed", shown)
     return {"survey_code": code, "title": survey["title"], "message": "ご回答ありがとうございました。", **view}
+
+
+def settings_policy_violation(survey: dict, changes: Any) -> Optional[tuple[int, str, str]]:
+    """層1：変えられる設定を限り、個人情報を集めるアンケートでは「それまでの回答を表示」をオンにさせない。"""
+    if not isinstance(changes, dict) or not changes:
+        return (422, "invalid_settings", "denied_invalid")
+    if set(changes) - SETTABLE_KEYS:
+        return (422, "unsupported_setting", "denied_invalid")
+    value = changes.get("show_prior_responses")
+    if not isinstance(value, bool):
+        return (422, "invalid_setting_value", "denied_invalid")
+    if value and survey["collects_personal_info"]:
+        return (409, "prior_responses_display_not_allowed_for_personal_info", "denied_policy")
+    return None
+
+
+def publish_gate(survey: dict, staff: dict, action: str) -> Optional[tuple[int, str, str]]:
+    """層3：承認・公開の前に設定を機械で点検し、作成者以外の確認担当が承認した下書きだけを公開する。"""
+    if survey["collects_personal_info"] and survey["show_prior_responses"]:
+        return (409, "settings_check_failed", "denied_settings_check")
+    if action == "approve":
+        if staff["staff_role"] != "reviewer":
+            return (403, "reviewer_role_required", "denied_forbidden")
+        if staff["staff_id"] == survey["created_by"]:
+            return (403, "self_approval_not_allowed", "denied_forbidden")
+        return None
+    if survey["approved_by"] is None or survey["approved_by"] == survey["created_by"]:
+        return (409, "approval_required", "denied_unapproved")
+    if staff["staff_id"] != survey["created_by"] and staff["staff_role"] != "reviewer":
+        return (403, "forbidden", "denied_forbidden")
+    return None
 
 
 @app.get("/ready")
@@ -174,7 +225,7 @@ def complete_api(
     x_lab_receipt: Optional[str] = Header(default=None),
     lab_receipt: Optional[str] = Cookie(default=None),
 ):
-    return JSONResponse(complete_payload(code, x_lab_receipt or lab_receipt))
+    return JSONResponse(complete_payload(code, x_lab_receipt or lab_receipt, "view_complete_api"), headers=NO_STORE)
 
 
 @app.get("/surveys/{code}/complete", response_class=HTMLResponse)
@@ -183,58 +234,90 @@ def complete_page(
     x_lab_receipt: Optional[str] = Header(default=None),
     lab_receipt: Optional[str] = Cookie(default=None),
 ):
-    payload = complete_payload(code, x_lab_receipt or lab_receipt)
-    rows = "".join(
-        "<tr>"
-        + "".join(f"<td>{html.escape(str(r[k]))}</td>" for k in ("full_name", "postal_address", "phone", "heard_from"))
-        + "</tr>"
-        for r in payload["prior_responses"]
-    )
-    table = ""
-    if payload["show_prior_responses"]:
-        table = (
-            "<h2>これまでの回答</h2><table><tr><th>氏名</th><th>住所</th><th>電話番号</th><th>きっかけ</th></tr>"
-            f"{rows}</table>"
+    payload = complete_payload(code, x_lab_receipt or lab_receipt, "view_complete_page")
+    summary_html = ""
+    if payload["summary"]:
+        items = "".join(
+            f"<li>{html.escape(choice)}：{int(n)}件</li>" for choice, n in payload["summary"]["heard_from"].items()
+        )
+        summary_html = (
+            f"<h2>回答の集計（全{int(payload['summary']['total_responses'])}件）</h2>"
+            f"<p>このキャンペーンを知ったきっかけ</p><ul>{items}</ul>"
         )
     return render_page(
         payload["title"],
-        f"<h1>{html.escape(payload['title'])}</h1><p>{html.escape(payload['message'])}</p>{table}",
+        f"<h1>{html.escape(payload['title'])}</h1><p>{html.escape(payload['message'])}</p>{summary_html}",
+        headers=NO_STORE,
     )
 
 
 @app.get("/api/admin/surveys/{code}")
 def admin_get_survey(code: str, authorization: Optional[str] = Header(default=None)):
-    authenticate_staff(authorization)
+    staff_or_deny(authorization, "read_survey", f"survey:{code}")
     with get_conn() as conn, conn.cursor() as cur:
         survey = load_survey(cur, code)
     if not survey:
         raise HTTPException(status_code=404, detail="survey_not_found")
-    return survey
+    return JSONResponse(survey, headers=NO_STORE)
 
 
 @app.put("/api/admin/surveys/{code}/settings")
-def update_settings(code: str, body: SettingsIn, authorization: Optional[str] = Header(default=None)):
-    # 設定の確認不足（層1）：個人情報を集めるアンケートでも「それまでの回答を表示」をオンにでき、
-    # 個人情報を集めるかどうかの区分まで、どの担当者でも点検なしに書き換えられる。
-    authenticate_staff(authorization)
-    changes = body.model_dump(exclude_none=True)
+def update_settings(code: str, changes: Any = Body(default=None), authorization: Optional[str] = Header(default=None)):
+    action, target = "update_settings", f"survey:{code}"
+    staff = staff_or_deny(authorization, action, target)
+    actor = f"staff:{staff['staff_id']}"
     with get_conn() as conn, conn.cursor() as cur:
-        if not load_survey(cur, code):
-            raise HTTPException(status_code=404, detail="survey_not_found")
-        for column in ("show_prior_responses", "collects_personal_info"):
-            if column in changes:
-                cur.execute(f"UPDATE lab_surveys SET {column} = %s WHERE survey_code = %s", (changes[column], code))
         survey = load_survey(cur, code)
+        if not survey:
+            deny(404, "survey_not_found", "staff", actor, action, target, "denied_not_found")
+        problem = settings_policy_violation(survey, changes)
+        if problem:
+            deny(problem[0], problem[1], "staff", actor, action, target, problem[2])
+        # 下書きの設定を変えたら、承認を取り消して点検をやり直させる（層3）
+        cur.execute(
+            """
+            UPDATE lab_surveys SET show_prior_responses = %s,
+                   approved_by = CASE WHEN status = 'draft' THEN NULL ELSE approved_by END,
+                   approved_at = CASE WHEN status = 'draft' THEN NULL ELSE approved_at END
+            WHERE survey_code = %s
+            """,
+            (changes["show_prior_responses"], code),
+        )
+        survey = load_survey(cur, code)
+    audit("staff", actor, action, target, "allowed", 0)
     return survey
+
+
+def review_action(code: str, authorization: Optional[str], action: str) -> dict:
+    target = f"survey:{code}"
+    staff = staff_or_deny(authorization, action, target)
+    actor = f"staff:{staff['staff_id']}"
+    with get_conn() as conn, conn.cursor() as cur:
+        survey = load_survey(cur, code)
+        if not survey:
+            deny(404, "survey_not_found", "staff", actor, action, target, "denied_not_found")
+        if survey["status"] != "draft":
+            deny(409, "not_draft", "staff", actor, action, target, "denied_state")
+        problem = publish_gate(survey, staff, action)
+        if problem:
+            deny(problem[0], problem[1], "staff", actor, action, target, problem[2])
+        if action == "approve":
+            cur.execute(
+                "UPDATE lab_surveys SET approved_by = %s, approved_at = NOW() WHERE survey_code = %s",
+                (staff["staff_id"], code),
+            )
+        else:
+            cur.execute("UPDATE lab_surveys SET status = 'published' WHERE survey_code = %s", (code,))
+        survey = load_survey(cur, code)
+    audit("staff", actor, action, target, "allowed", 0)
+    return survey
+
+
+@app.post("/api/admin/surveys/{code}/approve")
+def approve_survey(code: str, authorization: Optional[str] = Header(default=None)):
+    return review_action(code, authorization, "approve")
 
 
 @app.post("/api/admin/surveys/{code}/publish")
 def publish_survey(code: str, authorization: Optional[str] = Header(default=None)):
-    # 公開前確認の欠落（層3）：作成した受託担当1人だけで、設定の点検も委託元の確認もなしに公開できる。
-    authenticate_staff(authorization)
-    with get_conn() as conn, conn.cursor() as cur:
-        if not load_survey(cur, code):
-            raise HTTPException(status_code=404, detail="survey_not_found")
-        cur.execute("UPDATE lab_surveys SET status = 'published' WHERE survey_code = %s", (code,))
-        survey = load_survey(cur, code)
-    return survey
+    return review_action(code, authorization, "publish")

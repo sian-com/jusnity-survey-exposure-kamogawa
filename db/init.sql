@@ -29,8 +29,8 @@ CREATE TABLE lab_surveys (
 );
 
 INSERT INTO lab_surveys (survey_code, title, status, collects_personal_info, show_prior_responses, created_by, approved_by, approved_at) VALUES
-    -- 設定の確認不足：個人情報を集める応募アンケートなのに「それまでの回答を表示」がオンのまま公開されている
-    ('S-GIFT', 'プレゼントキャンペーン応募アンケート（架空）', 'published', TRUE, TRUE, 1, NULL, NULL),
+    -- 層1：個人情報を集める応募アンケートでは「それまでの回答を表示」をオフにし、委託元の確認担当の承認を経て公開した状態
+    ('S-GIFT', 'プレゼントキャンペーン応募アンケート（架空）', 'published', TRUE, FALSE, 1, 3, '2026-08-31T12:00:00+09:00'),
     ('S-POLL', '施設の満足度クイックアンケート（架空・個人情報なし）', 'published', FALSE, TRUE, 1, NULL, NULL),
     ('S-DRAFT', '次回キャンペーン応募アンケート（下書き・架空）', 'draft', TRUE, FALSE, 1, NULL, NULL),
     ('S-DRAFT2', '返礼品モニター募集アンケート（下書き・架空）', 'draft', TRUE, FALSE, 2, NULL, NULL);
@@ -59,7 +59,7 @@ INSERT INTO lab_survey_responses (survey_code, receipt_token, full_name, postal_
     ('S-POLL', 'rcp_seed_poll_02', NULL, NULL, NULL, NULL, 'チラシ', '2026-08-30T11:00:00+09:00'),
     ('S-POLL', 'rcp_seed_poll_03', NULL, NULL, NULL, NULL, 'SNS', '2026-08-30T12:00:00+09:00');
 
--- 閲覧・設定変更・公開の記録用テーブル（main ではアプリが1行も書かない）
+-- 層4：閲覧・設定変更・承認・公開の記録（個人情報・受付番号・トークンは入れない）
 CREATE TABLE lab_access_logs (
     log_id SERIAL PRIMARY KEY,
     occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -71,6 +71,16 @@ CREATE TABLE lab_access_logs (
     returned_count INTEGER NOT NULL DEFAULT 0
 );
 
--- アプリ接続ロールには全テーブルの読み書きをまとめて渡している（スーパーユーザーではない）
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO lab_app;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO lab_app;
+-- アプリ接続ロールの権限を、必要な表・列・操作に絞る
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO lab_app;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC, lab_app;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC, lab_app;
+GRANT SELECT (staff_id, api_token, staff_role) ON lab_staff_accounts TO lab_app;
+GRANT SELECT ON lab_surveys TO lab_app;
+GRANT UPDATE (status, show_prior_responses, approved_by, approved_at) ON lab_surveys TO lab_app;
+GRANT SELECT, INSERT ON lab_survey_responses TO lab_app;
+GRANT USAGE ON SEQUENCE lab_survey_responses_response_id_seq TO lab_app;
+-- 記録は追記だけ（読み出し・書き換え・削除はできない）
+GRANT INSERT ON lab_access_logs TO lab_app;
+GRANT USAGE ON SEQUENCE lab_access_logs_log_id_seq TO lab_app;
