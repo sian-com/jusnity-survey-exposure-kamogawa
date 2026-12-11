@@ -93,14 +93,20 @@ for _ in range(40):
     st, text = call("GET", "/ready")
     if st == 200:
         try:
-            ready = json.loads(text).get("service") == SERVICE_ID
+            d = json.loads(text)
+            if d.get("service") == SERVICE_ID:
+                if d.get("variant") != "vulnerable-main":
+                    fail(
+                        f"{SERVICE_ID} on {BASE} has variant={d.get('variant')!r}, expected 'vulnerable-main' "
+                        "(stop the other branch with 'docker compose down -v' first)"
+                    )
+                ready = True
+                break
         except Exception:
             ready = False
-        if ready:
-            break
     time.sleep(1)
 if not ready:
-    fail(f"{SERVICE_ID} did not become ready on {BASE} (another service may be using port {PORT})")
+    fail(f"{SERVICE_ID} (vulnerable-main) did not become ready on {BASE} (another service may be using port {PORT})")
 
 pre_logs = psql("SELECT count(*) FROM lab_access_logs;")
 if not pre_logs.isdigit():
